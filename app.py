@@ -5,8 +5,8 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-DEFAULT_INPUT_XLSX = Path("Nas100.xlsx")
-TICKER_COLUMN = "Ticker"  # Falls back to first column if header differs
+DEFAULT_INPUT_TICKERS = Path("tickers.txt")
+TICKER_COLUMN = "Ticker"  # Only used if an .xlsx/.xls file is passed via --input
 
 BB_LENGTH = 55
 BB_MULT = 2.0
@@ -54,8 +54,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-i", "--input",
         type=Path,
-        default=DEFAULT_INPUT_XLSX,
-        help="Path to input Excel file (default: Nas100.xlsx)",
+        default=DEFAULT_INPUT_TICKERS,
+        help="Path to tickers file (.txt, .csv, .xlsx) (default: tickers.txt)",
     )
     parser.add_argument(
         "-o", "--output",
@@ -65,21 +65,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_tickers(xlsx_path: Path, col_name: str) -> list[str]:
-    print(f"Reading Excel file: {xlsx_path}", flush=True)
-    df = pd.read_excel(xlsx_path, engine="openpyxl")
-    if df.empty:
+def load_tickers(tickers_path: Path, col_name: str = TICKER_COLUMN) -> list[str]:
+    print(f"Reading tickers file: {tickers_path}", flush=True)
+    if not tickers_path.exists():
         return []
-    col = col_name if col_name in df.columns else df.columns[0]
-    tickers = (
-        df[col]
-        .dropna()
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .str.replace(".", "-", regex=False)
-    )
-    tickers = [t for t in tickers if t and t != "NAN"]
+
+    if tickers_path.suffix.lower() in {".xlsx", ".xls"}:
+        df = pd.read_excel(tickers_path, engine="openpyxl")
+        if df.empty:
+            return []
+        col = col_name if col_name in df.columns else df.columns[0]
+        raw_items = df[col].dropna().astype(str).tolist()
+    else:
+        lines = tickers_path.read_text(encoding="utf-8").splitlines()
+        raw_items = []
+        for line in lines:
+            cleaned = line.split("#", 1)[0].strip()
+            if cleaned:
+                raw_items.extend(part.strip() for part in cleaned.split(","))
+
+    tickers = [
+        item.upper().replace(".", "-")
+        for item in raw_items
+        if item and item.strip().upper() not in {"NAN", "TICKER"}
+    ]
     return list(dict.fromkeys(tickers))
 
 
