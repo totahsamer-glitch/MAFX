@@ -1,5 +1,6 @@
 import argparse
 from pathlib import Path
+import time
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -15,6 +16,10 @@ ICHI_BASE = 26
 ICHI_SPAN_B = 52
 ICHI_DISPLACEMENT = 26
 
+BATCH_SIZE = 20
+BATCH_PAUSE_SEC = 1.5
+DOWNLOAD_TIMEOUT_SEC = 30
+
 # Maps user choice -> (yfinance interval, safe lookback period)
 TIMEFRAME_CONFIG = {
     "15m": ("15m", "1mo"),   # Intraday <= 60 days max in yfinance
@@ -26,9 +31,9 @@ TIMEFRAME_CONFIG = {
 
 def choose_timeframe_interactive() -> str:
     menu = list(TIMEFRAME_CONFIG.keys())
-    print("\nSelect timeframe to scan:")
+    print("\nSelect timeframe to scan:", flush=True)
     for i, tf in enumerate(menu, start=1):
-        print(f"  {i}. {tf}")
+        print(f"  {i}. {tf}", flush=True)
 
     while True:
         choice = input("Enter choice (15m / 1h / 1d / 1w or 1-4): ").strip().lower()
@@ -36,7 +41,7 @@ def choose_timeframe_interactive() -> str:
             return choice
         if choice.isdigit() and 1 <= int(choice) <= len(menu):
             return menu[int(choice) - 1]
-        print("Invalid selection. Please enter 15m, 1h, 1d, 1w, or a number 1-4.")
+        print("Invalid selection. Please enter 15m, 1h, 1d, 1w, or a number 1-4.", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +66,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_tickers(xlsx_path: Path, col_name: str) -> list[str]:
+    print(f"Reading Excel file: {xlsx_path}", flush=True)
     df = pd.read_excel(xlsx_path, engine="openpyxl")
     if df.empty:
         return []
@@ -215,7 +221,47 @@ def extract_ticker_df(raw: pd.DataFrame, ticker: str) -> pd.DataFrame:
     return sub.dropna(subset=["Close", "High", "Low"])
 
 
+def download_in_batches(tickers: list[str], interval: str, period: str) -> dict[str, pd.DataFrame]:
+    frames: dict[str, pd.DataFrame] = {}
+    total = len(tickers)
+    total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+
+    for start in range(0, total, BATCH_SIZE):
+        batch = tickers[start : start + BATCH_SIZE]
+        batch_num = start // BATCH_SIZE + 1
+        print(f"[batch {batch_num}/{total_batches}] Fetching {len(batch)} tickers...", flush=True)
+
+        try:
+            raw = yf.download(
+                tickers=batch,
+                period=period,
+                interval=interval,
+                auto_adjust=True,
+                group_by="ticker",
+                threads=False,
+                progress=False,
+                timeout=DOWNLOAD_TIMEOUT_SEC,
+            )
+        except Exception as exc:
+            print(f"[batch {batch_num}] Download error: {exc}", flush=True)
+            continue
+
+        loaded = 0
+        for ticker in batch:
+            df = extract_ticker_df(raw, ticker)
+            if not df.empty:
+                frames[ticker] = df
+                loaded += 1
+
+        print(f"[batch {batch_num}/{total_batches}] Got data for {loaded}/{len(batch)} tickers.", flush=True)
+        if start + BATCH_SIZE < total:
+            time.sleep(BATCH_PAUSE_SEC)
+
+    return frames
+
+
 def write_two_table_csv(path: Path, tf_label: str, ichi_rows: list[dict], bb_rows: list[dict]) -> None:
+    print(f"Writing CSV: {path}", flush=True)
     ichi_cols = ["Ticker", "Signal", "Candles", "Close", "Cloud_Top", "Cloud_Bot"]
     bb_cols = ["Ticker", "Signal", "Candles", "Close", "BB_Upper", "BB_Lower"]
 
@@ -240,23 +286,17 @@ def main() -> None:
     if not tickers:
         raise ValueError(f"No tickers found in {args.input}")
 
-    print(f"Downloading {len(tickers)} tickers ({tf_label} -> interval={interval}, period={period})...")
-    raw = yf.download(
-        tickers=tickers,
-        period=period,
-        interval=interval,
-        auto_adjust=True,
-        group_by="ticker",
-        threads=True,
-        progress=False,
-    )
+    print(f"Downloading {len(tickers)} tickers ({tf_label} -> interval={interval}, period={period})...", flush=True)
+    frames = download_in_batches(tickers, interval, period)
+    if not frames:
+        raise RuntimeError("No market data returned from yfinance (likely rate-limited or blocked on runner IP).")
 
     ichi_signals: list[dict] = []
     bb_signals: list[dict] = []
     min_bars = max(BB_LENGTH + 5, ICHI_SPAN_B + ICHI_DISPLACEMENT + 5)
 
-    for ticker in tickers:
-        df = extract_ticker_df(raw, ticker)
+    print(f"Screening {len(frames)} loaded tickers...", flush=True)
+    for ticker, df in frames.items():
         if len(df) < min_bars:
             continue
 
@@ -269,7 +309,7 @@ def main() -> None:
             bb_signals.append({"Ticker": ticker, **bb_res})
 
     write_two_table_csv(output_csv, tf_label, ichi_signals, bb_signals)
-    print(f"Done! Saved {len(ichi_signals)} Ichimoku and {len(bb_signals)} BB signals to {output_csv}")
+    print(f"Done! Saved {len(ichi_signals)} Ichimoku and {len(bb_signals)} BB signals to {output_csv}", flush=True)
 
 
 if __name__ == "__main__":
