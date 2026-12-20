@@ -17,10 +17,10 @@ ICHI_SPAN_B = 52
 ICHI_DISPLACEMENT = 26
 
 TIMEFRAMES = {
-    "15m": ("15m", "1mo", 140),
-    "1h": ("1h", "3mo", 140),
-    "1d": ("1d", "1y", 120),
-    "1w": ("1wk", "5y", 120),
+    "15m": ("15m", "1mo", 120),
+    "1h":  ("1h",  "6mo", 120),
+    "1d":  ("1d",  "1y",  110),
+    "1w":  ("1wk", "5y",  110),
 }
 
 
@@ -83,7 +83,7 @@ def check_ichimoku(df: pd.DataFrame) -> dict | None:
 
     if 1 <= above_streak <= 2:
         return {
-            "Signal": "Breakout Above Cloud",
+            "Signal": "Above Cloud",
             "Candles": above_streak,
             "Close": round(float(close.iloc[-1]), 2),
             "Cloud_Top": round(float(cloud_top.iloc[-1]), 2),
@@ -91,7 +91,7 @@ def check_ichimoku(df: pd.DataFrame) -> dict | None:
         }
     if 1 <= below_streak <= 2:
         return {
-            "Signal": "Breakout Below Cloud",
+            "Signal": "Below Cloud",
             "Candles": below_streak,
             "Close": round(float(close.iloc[-1]), 2),
             "Cloud_Top": round(float(cloud_top.iloc[-1]), 2),
@@ -107,41 +107,48 @@ def check_bollinger_55(df: pd.DataFrame) -> dict | None:
     upper = basis + dev
     lower = basis - dev
 
-    if pd.isna(upper.iloc[-1]) or pd.isna(lower.iloc[-1]) or len(close) < 3:
+    if len(close) < 4 or pd.isna(upper.iloc[-1]) or pd.isna(lower.iloc[-1]):
         return None
 
     in_band = (close >= lower) & (close <= upper)
-    from_above_cross = in_band & (close.shift(1) > upper.shift(1))
-    from_below_cross = in_band & (close.shift(1) < lower.shift(1))
+    above_band = close > upper
+    below_band = close < lower
 
+    # Check if re-entry into the band happened on the latest bar (1) or 1 bar ago (2),
+    # and stayed inside the band since that cross.
     for offset in (0, 1):
         idx = len(close) - 1 - offset
-        if idx < 0:
+        if idx < 1:
             break
-        if bool(in_band.iloc[idx:].all()):
-            if bool(from_above_cross.iloc[idx]):
-                return {
-                    "Signal": "Crossed In From Above BB",
-                    "Candles": offset + 1,
-                    "Close": round(float(close.iloc[-1]), 2),
-                    "BB_Upper": round(float(upper.iloc[-1]), 2),
-                    "BB_Lower": round(float(lower.iloc[-1]), 2),
-                }
-            if bool(from_below_cross.iloc[idx]):
-                return {
-                    "Signal": "Crossed In From Below BB",
-                    "Candles": offset + 1,
-                    "Close": round(float(close.iloc[-1]), 2),
-                    "BB_Upper": round(float(upper.iloc[-1]), 2),
-                    "BB_Lower": round(float(lower.iloc[-1]), 2),
-                }
+        if not bool(in_band.iloc[idx:].all()):
+            continue
+
+        if bool(above_band.iloc[idx - 1]) and bool(in_band.iloc[idx]):
+            return {
+                "Signal": "Re-Entered From Above",
+                "Candles": offset + 1,
+                "Close": round(float(close.iloc[-1]), 2),
+                "BB_Basis": round(float(basis.iloc[-1]), 2),
+                "BB_Upper": round(float(upper.iloc[-1]), 2),
+                "BB_Lower": round(float(lower.iloc[-1]), 2),
+            }
+        if bool(below_band.iloc[idx - 1]) and bool(in_band.iloc[idx]):
+            return {
+                "Signal": "Re-Entered From Below",
+                "Candles": offset + 1,
+                "Close": round(float(close.iloc[-1]), 2),
+                "BB_Basis": round(float(basis.iloc[-1]), 2),
+                "BB_Upper": round(float(upper.iloc[-1]), 2),
+                "BB_Lower": round(float(lower.iloc[-1]), 2),
+            }
     return None
 
 
 def fetch_history(ticker: str, interval: str, period: str, retries: int = 2) -> pd.DataFrame:
     for attempt in range(retries + 1):
         try:
-            df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=True)
+            # auto_adjust=False keeps raw OHLC closer to chart prices for BB/Ichimoku
+            df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
             if df is not None and not df.empty and {"High", "Low", "Close"}.issubset(df.columns):
                 clean = df.dropna(subset=["High", "Low", "Close"])
                 if not clean.empty:
@@ -149,19 +156,8 @@ def fetch_history(ticker: str, interval: str, period: str, retries: int = 2) -> 
         except Exception:
             pass
         if attempt < retries:
-            time.sleep(0.8 * (attempt + 1) + random.uniform(0, 0.4))
+            time.sleep(0.7 * (attempt + 1) + random.uniform(0, 0.3))
     return pd.DataFrame()
-
-
-def build_two_table_csv(timeframe: str, ichi_df: pd.DataFrame, bb_df: pd.DataFrame) -> str:
-    header_ichi = f"ICHIMOKU BREAKOUTS - {timeframe.upper()} (MAX 2 CANDLES)\n"
-    header_bb = f"\nBOLLINGER BANDS 55 RE-ENTRY - {timeframe.upper()} (MAX 2 CANDLES)\n"
-    return (
-        header_ichi
-        + ichi_df.to_csv(index=False)
-        + header_bb
-        + bb_df.to_csv(index=False)
-    )
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -201,15 +197,14 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
         ichi_rows, columns=["Ticker", "Signal", "Candles", "Close", "Cloud_Top", "Cloud_Bot"]
     )
     bb_df = pd.DataFrame(
-        bb_rows, columns=["Ticker", "Signal", "Candles", "Close", "BB_Upper", "BB_Lower"]
+        bb_rows, columns=["Ticker", "Signal", "Candles", "Close", "BB_Basis", "BB_Upper", "BB_Lower"]
     )
     stats = {
         "requested": len(targets),
         "loaded": loaded,
         "failed": failed,
         "skipped_short": skipped_short,
-        "ichi_count": len(ichi_df),
-        "bb_count": len(bb_df),
+        "as_of": pd.Timestamp.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
     }
     return ichi_df, bb_df, stats
 
@@ -217,11 +212,13 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
 st.set_page_config(page_title="MAFX Screener", layout="wide")
 st.title("MAFX Screener — Ichimoku & BB(55)")
 
-timeframe = st.selectbox("Timeframe", options=list(TIMEFRAMES.keys()), index=2)
-max_tickers = st.number_input("Max tickers (0 = all)", min_value=0, max_value=500, value=15, step=5)
-run_clicked = st.button("Run Scan", type="primary")
+col1, col2 = st.columns([1, 1])
+with col1:
+    timeframe = st.selectbox("Timeframe", options=list(TIMEFRAMES.keys()), index=2)
+with col2:
+    max_tickers = st.number_input("Max tickers (0 = all)", min_value=0, max_value=500, value=15, step=5)
 
-if run_clicked:
+if st.button("Run Scan", type="primary"):
     try:
         tickers = load_tickers(DEFAULT_TICKERS_FILE)
     except Exception as exc:
@@ -232,25 +229,18 @@ if run_clicked:
         st.warning("tickers.txt is empty.")
         st.stop()
 
-    with st.spinner(f"Scanning {min(len(tickers), int(max_tickers)) if max_tickers else len(tickers)} tickers on {timeframe}..."):
+    count_label = min(len(tickers), int(max_tickers)) if max_tickers else len(tickers)
+    with st.spinner(f"Scanning {count_label} tickers on {timeframe}..."):
         ichi_df, bb_df, stats = run_scan_cached(timeframe, int(max_tickers), tuple(tickers))
 
-    csv_text = build_two_table_csv(timeframe, ichi_df, bb_df)
-
     st.caption(
-        f"Requested: {stats['requested']} | Loaded: {stats['loaded']} | "
-        f"Failed: {stats['failed']} | Short history skipped: {stats['skipped_short']}"
+        f"As of {stats['as_of']} | Requested: {stats['requested']} | "
+        f"Loaded: {stats['loaded']} | Failed: {stats['failed']} | "
+        f"Short history skipped: {stats['skipped_short']}"
     )
 
-    st.subheader("Ichimoku Breakouts (Max 2 Candles)")
-    st.dataframe(ichi_df, use_container_width=True)
+    st.subheader("Ichimoku Cloud Breakouts (Max 2 Candles)")
+    st.dataframe(ichi_df, use_container_width=True, hide_index=True)
 
     st.subheader("Bollinger Bands 55 Re-Entry (Max 2 Candles)")
-    st.dataframe(bb_df, use_container_width=True)
-
-    st.download_button(
-        label="Download Two-Table CSV",
-        data=csv_text.encode("utf-8"),
-        file_name=f"nas100_signals_{timeframe}.csv",
-        mime="text/csv",
-    )
+    st.dataframe(bb_df, use_container_width=True, hide_index=True)
