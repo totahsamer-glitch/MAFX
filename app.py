@@ -1,10 +1,13 @@
 import random
+import re
 import time
 from pathlib import Path
 
 import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
+from bs4 import BeautifulSoup
 
 DEFAULT_TICKERS_FILE = Path("tickers.txt")
 
@@ -21,6 +24,14 @@ TIMEFRAMES = {
     "1h":  ("1h",  "6mo", 120),
     "1d":  ("1d",  "1y",  110),
     "1w":  ("1wk", "5y",  110),
+}
+
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
@@ -188,6 +199,114 @@ def _series_latest(stmt: pd.DataFrame, row_names: list[str]) -> float | None:
     return None
 
 
+def _parse_date_str(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s*\([^)]*\)", "", str(raw)).strip()
+    if not cleaned or cleaned.lower() in {"n/a", "-", "tbd"}:
+        return None
+    try:
+        ts = pd.to_datetime(cleaned, errors="raise")
+        return ts.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def _extract_target_from_html(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    for tr in soup.find_all("tr"):
+        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+        if len(cells) >= 2 and cells[0].lower().startswith("price target"):
+            m = re.search(r"([0-9]+(?:\.[0-9]{1,2})?)", cells[1].replace(",", ""))
+            if m:
+                return f"{float(m.group(1)):.2f}"
+
+    for pat in (
+        r"(?:average|mean)?\s*price\s+target[^$0-9]{0,120}?\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        r'"priceTarget"\s*:\s*([0-9]+(?:\.[0-9]{1,2})?)',
+    ):
+        m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            val = float(m.group(1))
+            if val > 0:
+                return f"{val:.2f}"
+    return None
+
+
+def _extract_earnings_from_html(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    for tr in soup.find_all("tr"):
+        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+        if len(cells) >= 2 and "earnings date" in cells[0].lower():
+            parsed = _parse_date_str(cells[1])
+            if parsed:
+                return parsed
+
+    for el in soup.find_all(["td", "th", "span", "div", "a"]):
+        if el.get_text(" ", strip=True).lower() == "earnings date":
+            nxt = el.find_next_sibling()
+            if nxt:
+                parsed = _parse_date_str(nxt.get_text(" ", strip=True))
+                if parsed:
+                    return parsed
+            if el.parent:
+                parts = [p.strip() for p in el.parent.stripped_strings]
+                if len(parts) >= 2:
+                    parsed = _parse_date_str(parts[1])
+                    if parsed:
+                        return parsed
+
+    m = re.search(
+        r"earnings\s+date[^A-Za-z0-9]{1,40}([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4}|\d{4}-\d{2}-\d{2})",
+        html,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return _parse_date_str(m.group(1))
+    return None
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_stockanalysis_data(ticker: str) -> tuple[str, str]:
+    """Fetch (price_target, earnings_date) from StockAnalysis."""
+    slug = ticker.lower().replace("-", ".")
+    price_target = "N/A"
+    earnings_date = "N/A"
+
+    # 1) Forecast page (primary source for Price Target)
+    forecast_url = f"https://stockanalysis.com/stocks/{slug}/forecast/"
+    try:
+        resp = requests.get(forecast_url, headers=HTTP_HEADERS, timeout=10)
+        if resp.ok and resp.text:
+            pt = _extract_target_from_html(resp.text)
+            if pt:
+                price_target = pt
+            ed = _extract_earnings_from_html(resp.text)
+            if ed:
+                earnings_date = ed
+    except Exception:
+        pass
+
+    # 2) Overview page (primary source for Earnings Date, fallback for Price Target)
+    if earnings_date == "N/A" or price_target == "N/A":
+        overview_url = f"https://stockanalysis.com/stocks/{slug}/"
+        try:
+            resp = requests.get(overview_url, headers=HTTP_HEADERS, timeout=10)
+            if resp.ok and resp.text:
+                if earnings_date == "N/A":
+                    ed = _extract_earnings_from_html(resp.text)
+                    if ed:
+                        earnings_date = ed
+                if price_target == "N/A":
+                    pt = _extract_target_from_html(resp.text)
+                    if pt:
+                        price_target = pt
+        except Exception:
+            pass
+
+    return price_target, earnings_date
+
+
 def _to_utc_timestamp(val) -> pd.Timestamp | None:
     try:
         ts = pd.Timestamp(val)
@@ -200,110 +319,56 @@ def _to_utc_timestamp(val) -> pd.Timestamp | None:
         return None
 
 
-def _extract_earnings_date(t: yf.Ticker, info: dict) -> str:
-    now_utc = pd.Timestamp.utcnow()
+def _extract_yf_earnings_date(t: yf.Ticker | None, info: dict) -> str:
+    if t is not None:
+        now_utc = pd.Timestamp.utcnow()
+        try:
+            ed_df = t.get_earnings_dates(limit=12)
+            if ed_df is not None and not ed_df.empty:
+                valid_ts = [ts for ts in (_to_utc_timestamp(x) for x in ed_df.index) if ts is not None]
+                if valid_ts:
+                    future = sorted(ts for ts in valid_ts if ts >= now_utc)
+                    return (future[0] if future else max(valid_ts)).strftime("%Y-%m-%d")
+        except Exception:
+            pass
 
-    # 1) get_earnings_dates() — prefer next upcoming date, fallback to most recent
-    try:
-        ed_df = t.get_earnings_dates(limit=12)
-        if ed_df is not None and not ed_df.empty:
-            idx_ts = [_to_utc_timestamp(x) for x in ed_df.index]
-            valid_ts = [ts for ts in idx_ts if ts is not None]
-            if valid_ts:
-                future = sorted(ts for ts in valid_ts if ts >= now_utc)
-                chosen = future[0] if future else max(valid_ts)
-                return chosen.strftime("%Y-%m-%d")
-    except Exception:
-        pass
-
-    # 2) calendar fallback
-    try:
-        cal = t.calendar
-        if isinstance(cal, dict):
-            ed = cal.get("Earnings Date")
-            if isinstance(ed, (list, tuple)) and ed:
-                ts = _to_utc_timestamp(ed[0])
+        try:
+            cal = t.calendar
+            if isinstance(cal, dict) and cal.get("Earnings Date"):
+                ed = cal["Earnings Date"]
+                val = ed[0] if isinstance(ed, (list, tuple)) else ed
+                ts = _to_utc_timestamp(val)
                 if ts is not None:
                     return ts.strftime("%Y-%m-%d")
-            elif ed is not None:
-                ts = _to_utc_timestamp(ed)
-                if ts is not None:
-                    return ts.strftime("%Y-%m-%d")
-        elif isinstance(cal, pd.DataFrame) and not cal.empty:
-            if "Earnings Date" in cal.index:
-                vals = cal.loc["Earnings Date"].dropna()
-                if not vals.empty:
-                    ts = _to_utc_timestamp(vals.iloc[0])
-                    if ts is not None:
-                        return ts.strftime("%Y-%m-%d")
-            elif "Earnings Date" in cal.columns:
-                vals = cal["Earnings Date"].dropna()
-                if not vals.empty:
-                    ts = _to_utc_timestamp(vals.iloc[0])
-                    if ts is not None:
-                        return ts.strftime("%Y-%m-%d")
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    # 3) info timestamps fallback
-    for key in ("earningsTimestamp", "earningsTimestampStart", "earningsTimestampEnd"):
+    for key in ("earningsTimestamp", "earningsTimestampStart"):
         raw = info.get(key)
         if raw is not None and not pd.isna(raw):
             try:
-                if isinstance(raw, (int, float)):
-                    ts = pd.to_datetime(int(raw), unit="s", utc=True)
-                else:
-                    ts = _to_utc_timestamp(raw)
+                ts = pd.to_datetime(int(raw), unit="s", utc=True) if isinstance(raw, (int, float)) else _to_utc_timestamp(raw)
                 if ts is not None:
                     return ts.strftime("%Y-%m-%d")
             except Exception:
                 pass
-
-    return "N/A"
-
-
-def _extract_beta(info: dict) -> str:
-    for key in ("beta", "beta3Year", "beta5Year"):
-        val = info.get(key)
-        if val is not None and not pd.isna(val):
-            try:
-                return f"{float(val):.2f}"
-            except Exception:
-                pass
-    return "N/A"
-
-
-def _extract_price_target(t: yf.Ticker, info: dict) -> str:
-    try:
-        pt = t.analyst_price_targets
-        if isinstance(pt, dict):
-            val = pt.get("mean") or pt.get("median")
-            if val is not None and not pd.isna(val):
-                return f"{float(val):.2f}"
-        elif isinstance(pt, pd.DataFrame) and not pt.empty:
-            for col in ("mean", "Mean", "median", "Median"):
-                if col in pt.columns and not pd.isna(pt[col].iloc[0]):
-                    return f"{float(pt[col].iloc[0]):.2f}"
-    except Exception:
-        pass
-
-    val = info.get("targetMeanPrice") or info.get("targetMedianPrice")
-    if val is not None and not pd.isna(val):
-        try:
-            return f"{float(val):.2f}"
-        except Exception:
-            pass
     return "N/A"
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_fundamentals(ticker: str) -> dict[str, str]:
-    t = yf.Ticker(ticker)
+    revenue = None
+    rev_growth = None
+    net_income = None
+    ni_growth = None
+    beta_str = "N/A"
+    yf_target = "N/A"
 
-    info: dict = {}
     try:
+        t = yf.Ticker(ticker)
         info = t.info or {}
     except Exception:
+        t = None
         info = {}
 
     revenue = info.get("totalRevenue")
@@ -311,7 +376,7 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
     net_income = info.get("netIncomeToCommon")
     ni_growth = info.get("earningsGrowth")
 
-    if revenue is None or rev_growth is None or net_income is None or ni_growth is None:
+    if (revenue is None or rev_growth is None or net_income is None or ni_growth is None) and t is not None:
         try:
             inc = t.income_stmt
             if revenue is None:
@@ -325,12 +390,32 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
         except Exception:
             pass
 
+    for key in ("beta", "beta3Year", "beta5Year"):
+        val = info.get(key)
+        if val is not None and not pd.isna(val):
+            try:
+                beta_str = f"{float(val):.2f}"
+                break
+            except Exception:
+                pass
+
+    target_val = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+    if target_val is not None and not pd.isna(target_val):
+        try:
+            yf_target = f"{float(target_val):.2f}"
+        except Exception:
+            pass
+
+    sa_target, sa_earnings = fetch_stockanalysis_data(ticker)
+    price_target = sa_target if sa_target != "N/A" else yf_target
+    earnings_date = sa_earnings if sa_earnings != "N/A" else _extract_yf_earnings_date(t, info)
+
     return {
         "Revenue": _format_metric_with_growth(revenue, rev_growth),
         "Net Income": _format_metric_with_growth(net_income, ni_growth),
-        "Beta": _extract_beta(info),
-        "Earnings Date": _extract_earnings_date(t, info),
-        "Price Target": _extract_price_target(t, info),
+        "Beta": beta_str,
+        "Earnings Date": earnings_date,
+        "Price Target": price_target,
     }
 
 
@@ -379,7 +464,7 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
         if ichi or bb:
             if ticker not in fundamentals_cache:
                 fundamentals_cache[ticker] = fetch_fundamentals(ticker)
-                time.sleep(0.25)
+                time.sleep(0.35)
             fund = fundamentals_cache[ticker]
 
             if ichi:
