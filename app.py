@@ -114,8 +114,6 @@ def check_bollinger_55(df: pd.DataFrame) -> dict | None:
     above_band = close > upper
     below_band = close < lower
 
-    # Check if re-entry into the band happened on the latest bar (1) or 1 bar ago (2),
-    # and stayed inside the band since that cross.
     for offset in (0, 1):
         idx = len(close) - 1 - offset
         if idx < 1:
@@ -144,10 +142,110 @@ def check_bollinger_55(df: pd.DataFrame) -> dict | None:
     return None
 
 
+def _format_scale(val: float | None) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    abs_val = abs(val)
+    if abs_val >= 1e12:
+        return f"{val / 1e12:.2f}T"
+    if abs_val >= 1e9:
+        return f"{val / 1e9:.2f}B"
+    if abs_val >= 1e6:
+        return f"{val / 1e6:.2f}M"
+    return f"{val:.2f}"
+
+
+def _format_metric_with_growth(val: float | None, growth: float | None) -> str:
+    val_str = _format_scale(val)
+    if val_str == "N/A":
+        return "N/A"
+    if growth is None or pd.isna(growth):
+        return val_str
+    pct = growth * 100.0
+    sign = "+" if pct > 0 else ""
+    return f"{val_str} {sign}{pct:.1f}%"
+
+
+def _series_yoy_growth(stmt: pd.DataFrame, row_names: list[str]) -> float | None:
+    if stmt is None or stmt.empty or stmt.shape[1] < 2:
+        return None
+    for name in row_names:
+        if name in stmt.index:
+            s = stmt.loc[name].dropna()
+            if len(s) >= 2 and float(s.iloc[1]) != 0:
+                return (float(s.iloc[0]) - float(s.iloc[1])) / abs(float(s.iloc[1]))
+    return None
+
+
+def _series_latest(stmt: pd.DataFrame, row_names: list[str]) -> float | None:
+    if stmt is None or stmt.empty:
+        return None
+    for name in row_names:
+        if name in stmt.index:
+            s = stmt.loc[name].dropna()
+            if not s.empty:
+                return float(s.iloc[0])
+    return None
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_fundamentals(ticker: str) -> dict[str, str]:
+    empty = {
+        "Revenue": "N/A",
+        "Net Income": "N/A",
+        "Rating": "N/A",
+        "Price Target": "N/A",
+    }
+    try:
+        t = yf.Ticker(ticker)
+        info = t.info or {}
+    except Exception:
+        return empty
+
+    revenue = info.get("totalRevenue")
+    rev_growth = info.get("revenueGrowth")
+
+    net_income = info.get("netIncomeToCommon")
+    ni_growth = info.get("earningsGrowth")
+
+    # Fallback to annual/quarterly income statements if growth/values are missing
+    if revenue is None or rev_growth is None or net_income is None or ni_growth is None:
+        try:
+            inc = t.income_stmt
+            if revenue is None:
+                revenue = _series_latest(inc, ["Total Revenue", "Operating Revenue"])
+            if rev_growth is None:
+                rev_growth = _series_yoy_growth(inc, ["Total Revenue", "Operating Revenue"])
+            if net_income is None:
+                net_income = _series_latest(inc, ["Net Income", "Net Income Common Stockholders"])
+            if ni_growth is None:
+                ni_growth = _series_yoy_growth(inc, ["Net Income", "Net Income Common Stockholders"])
+        except Exception:
+            pass
+
+    rating_raw = info.get("recommendationKey") or info.get("averageAnalystRating")
+    if isinstance(rating_raw, str) and rating_raw.strip():
+        rating = rating_raw.replace("_", " ").title()
+    else:
+        rating = "N/A"
+
+    target = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+    if target is not None and not pd.isna(target):
+        price_target = f"{float(target):.2f}"
+    else:
+        price_target = "N/A"
+
+    return {
+        "Revenue": _format_metric_with_growth(revenue, rev_growth),
+        "Net Income": _format_metric_with_growth(net_income, ni_growth),
+        "Rating": rating,
+        "Price Target": price_target,
+    }
+
+
 def fetch_history(ticker: str, interval: str, period: str, retries: int = 2) -> pd.DataFrame:
     for attempt in range(retries + 1):
         try:
-            # auto_adjust=False keeps raw OHLC closer to chart prices for BB/Ichimoku
             df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
             if df is not None and not df.empty and {"High", "Low", "Close"}.issubset(df.columns):
                 clean = df.dropna(subset=["High", "Low", "Close"])
@@ -167,6 +265,7 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
 
     ichi_rows: list[dict] = []
     bb_rows: list[dict] = []
+    fundamentals_cache: dict[str, dict[str, str]] = {}
     loaded = 0
     skipped_short = 0
     failed = 0
@@ -183,22 +282,33 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
             continue
 
         ichi = check_ichimoku(df)
-        if ichi:
-            ichi_rows.append({"Ticker": ticker, **ichi})
-
         bb = check_bollinger_55(df)
-        if bb:
-            bb_rows.append({"Ticker": ticker, **bb})
+
+        if ichi or bb:
+            if ticker not in fundamentals_cache:
+                fundamentals_cache[ticker] = fetch_fundamentals(ticker)
+                time.sleep(0.2)
+            fund = fundamentals_cache[ticker]
+
+            if ichi:
+                ichi_rows.append({"Ticker": ticker, **ichi, **fund})
+            if bb:
+                bb_rows.append({"Ticker": ticker, **bb, **fund})
 
         if i < len(targets) - 1:
             time.sleep(0.15)
 
-    ichi_df = pd.DataFrame(
-        ichi_rows, columns=["Ticker", "Signal", "Candles", "Close", "Cloud_Top", "Cloud_Bot"]
-    )
-    bb_df = pd.DataFrame(
-        bb_rows, columns=["Ticker", "Signal", "Candles", "Close", "BB_Basis", "BB_Upper", "BB_Lower"]
-    )
+    ichi_cols = [
+        "Ticker", "Signal", "Candles", "Close", "Cloud_Top", "Cloud_Bot",
+        "Revenue", "Net Income", "Rating", "Price Target",
+    ]
+    bb_cols = [
+        "Ticker", "Signal", "Candles", "Close", "BB_Basis", "BB_Upper", "BB_Lower",
+        "Revenue", "Net Income", "Rating", "Price Target",
+    ]
+
+    ichi_df = pd.DataFrame(ichi_rows, columns=ichi_cols)
+    bb_df = pd.DataFrame(bb_rows, columns=bb_cols)
     stats = {
         "requested": len(targets),
         "loaded": loaded,
