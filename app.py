@@ -1,5 +1,5 @@
-import os
 import random
+import re
 import time
 from pathlib import Path
 
@@ -23,6 +23,14 @@ TIMEFRAMES = {
     "1h":  ("1h",  "6mo", 120),
     "1d":  ("1d",  "1y",  110),
     "1w":  ("1wk", "5y",  110),
+}
+
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
@@ -190,122 +198,83 @@ def _series_latest(stmt: pd.DataFrame, row_names: list[str]) -> float | None:
     return None
 
 
-def _rating_from_counts(strong_buy: int, buy: int, hold: int, sell: int, strong_sell: int) -> str | None:
-    total = strong_buy + buy + hold + sell + strong_sell
-    if total <= 0:
-        return None
-    score = (
-        strong_buy * 1.0
-        + buy * 2.0
-        + hold * 3.0
-        + sell * 4.0
-        + strong_sell * 5.0
-    ) / total
-    if score <= 1.5:
-        return "Strong Buy"
-    if score <= 2.5:
-        return "Buy"
-    if score <= 3.5:
-        return "Hold"
-    if score <= 4.5:
-        return "Sell"
-    return "Strong Sell"
+def _strip_tags(html_fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", html_fragment)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def _rating_from_df(df: pd.DataFrame | None) -> str | None:
-    if df is None or df.empty:
-        return None
-    row = df.iloc[0]
-    cols = {c.lower(): c for c in df.columns}
-    keys = ["strongbuy", "buy", "hold", "sell", "strongsell"]
-    if all(k in cols for k in keys):
-        return _rating_from_counts(
-            int(row[cols["strongbuy"]] or 0),
-            int(row[cols["buy"]] or 0),
-            int(row[cols["hold"]] or 0),
-            int(row[cols["sell"]] or 0),
-            int(row[cols["strongsell"]] or 0),
-        )
-    return None
-
-
-def _get_finnhub_key() -> str:
+@st.cache_data(ttl=43200, show_spinner=False)
+def fetch_stockanalysis_forecast(ticker: str) -> tuple[str, str]:
+    """Fetch (rating, price_target) from stockanalysis.com/stocks/<ticker>/forecast/."""
+    slug = ticker.lower().replace("-", ".")
+    url = f"https://stockanalysis.com/stocks/{slug}/forecast/"
     try:
-        if "FINNHUB_API_KEY" in st.secrets:
-            return str(st.secrets["FINNHUB_API_KEY"]).strip()
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=10)
+        if not resp.ok or not resp.text:
+            return "N/A", "N/A"
+        html = resp.text
     except Exception:
-        pass
-    return os.getenv("FINNHUB_API_KEY", "").strip()
+        return "N/A", "N/A"
 
+    rating = "N/A"
+    price_target = "N/A"
 
-def _fetch_finnhub_analyst(ticker: str, api_key: str) -> tuple[str | None, str | None]:
-    rating = None
-    target = None
-    try:
-        r = requests.get(
-            "https://finnhub.io/api/v1/stock/recommendation",
-            params={"symbol": ticker, "token": api_key},
-            timeout=6,
-        )
-        if r.ok:
-            data = r.json()
-            if isinstance(data, list) and data:
-                latest = data[0]
-                rating = _rating_from_counts(
-                    int(latest.get("strongBuy") or 0),
-                    int(latest.get("buy") or 0),
-                    int(latest.get("hold") or 0),
-                    int(latest.get("sell") or 0),
-                    int(latest.get("strongSell") or 0),
-                )
-    except Exception:
-        pass
+    # Match consensus rating text near "analyst consensus" / "rating"
+    rating_patterns = [
+        r"consensus\s+rating[^<]{0,120}?<(?:span|strong|div|p)[^>]*>([^<]{2,30})<",
+        r"rating\s+is\s+(?:a\s+)?<strong>([^<]{2,30})</strong>",
+        r"\"rating\"\s*:\s*\"([^\"]{2,30})\"",
+    ]
+    for pat in rating_patterns:
+        m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            candidate = _strip_tags(m.group(1)).title()
+            if any(w in candidate.lower() for w in ("buy", "hold", "sell", "outperform", "underperform")):
+                rating = candidate
+                break
 
-    try:
-        r = requests.get(
-            "https://finnhub.io/api/v1/stock/price-target",
-            params={"symbol": ticker, "token": api_key},
-            timeout=6,
-        )
-        if r.ok:
-            data = r.json()
-            if isinstance(data, dict):
-                val = data.get("targetMean") or data.get("targetMedian")
-                if val is not None and float(val) > 0:
-                    target = f"{float(val):.2f}"
-    except Exception:
-        pass
+    # Match average/mean price target
+    target_patterns = [
+        r"(?:average|mean)\s+price\s+target[^$0-9]{0,120}?\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        r"price\s+target\s+of\s+\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        r"\"priceTarget\"\s*:\s*([0-9]+(?:\.[0-9]{1,2})?)",
+    ]
+    for pat in target_patterns:
+        m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            try:
+                val = float(m.group(1))
+                if val > 0:
+                    price_target = f"{val:.2f}"
+                    break
+            except ValueError:
+                pass
 
-    return rating, target
+    return rating, price_target
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_fundamentals(ticker: str) -> dict[str, str]:
-    result = {
-        "Revenue": "N/A",
-        "Net Income": "N/A",
-        "Rating": "N/A",
-        "Price Target": "N/A",
-        "_debug": "",
-    }
-    debug_notes: list[str] = []
-    t = yf.Ticker(ticker)
+    revenue = None
+    rev_growth = None
+    net_income = None
+    ni_growth = None
+    yf_rating = "N/A"
+    yf_target = "N/A"
 
-    info: dict = {}
     try:
+        t = yf.Ticker(ticker)
         info = t.info or {}
-        if not info:
-            debug_notes.append("info:empty")
-    except Exception as exc:
-        debug_notes.append(f"info:err({exc})")
+    except Exception:
+        t = None
+        info = {}
 
-    # Revenue & Net Income (+ YoY growth)
     revenue = info.get("totalRevenue")
     rev_growth = info.get("revenueGrowth")
     net_income = info.get("netIncomeToCommon")
     ni_growth = info.get("earningsGrowth")
 
-    if revenue is None or rev_growth is None or net_income is None or ni_growth is None:
+    if (revenue is None or rev_growth is None or net_income is None or ni_growth is None) and t is not None:
         try:
             inc = t.income_stmt
             if revenue is None:
@@ -316,75 +285,33 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
                 net_income = _series_latest(inc, ["Net Income", "Net Income Common Stockholders"])
             if ni_growth is None:
                 ni_growth = _series_yoy_growth(inc, ["Net Income", "Net Income Common Stockholders"])
-        except Exception as exc:
-            debug_notes.append(f"inc:err({exc})")
+        except Exception:
+            pass
 
-    result["Revenue"] = _format_metric_with_growth(revenue, rev_growth)
-    result["Net Income"] = _format_metric_with_growth(net_income, ni_growth)
-
-    # Analyst Rating
     rating_raw = info.get("recommendationKey") or info.get("averageAnalystRating")
     if isinstance(rating_raw, str) and rating_raw.strip():
-        result["Rating"] = rating_raw.replace("_", " ").title()
-    else:
-        for attr in ("recommendations_summary", "recommendations"):
-            try:
-                derived = _rating_from_df(getattr(t, attr, None))
-                if derived:
-                    result["Rating"] = derived
-                    break
-            except Exception as exc:
-                debug_notes.append(f"{attr}:err({exc})")
+        yf_rating = rating_raw.replace("_", " ").title()
 
-        if result["Rating"] == "N/A":
-            try:
-                ud = t.upgrades_downgrades
-                if ud is not None and not ud.empty and "ToGrade" in ud.columns:
-                    grades = ud["ToGrade"].dropna()
-                    if not grades.empty and str(grades.iloc[0]).strip():
-                        result["Rating"] = str(grades.iloc[0]).strip().title()
-            except Exception as exc:
-                debug_notes.append(f"ud:err({exc})")
+    target_val = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+    if target_val is not None and not pd.isna(target_val):
+        yf_target = f"{float(target_val):.2f}"
 
-    # Price Target
-    try:
-        pt = t.analyst_price_targets
-        if isinstance(pt, dict):
-            val = pt.get("mean") or pt.get("median")
-            if val is not None and not pd.isna(val):
-                result["Price Target"] = f"{float(val):.2f}"
-        elif isinstance(pt, pd.DataFrame) and not pt.empty:
-            for col in ("mean", "Mean", "median", "Median"):
-                if col in pt.columns and not pd.isna(pt[col].iloc[0]):
-                    result["Price Target"] = f"{float(pt[col].iloc[0]):.2f}"
-                    break
-    except Exception as exc:
-        debug_notes.append(f"pt:err({exc})")
+    sa_rating, sa_target = fetch_stockanalysis_forecast(ticker)
+    rating = sa_rating if sa_rating != "N/A" else yf_rating
+    price_target = sa_target if sa_target != "N/A" else yf_target
 
-    if result["Price Target"] == "N/A":
-        val = info.get("targetMeanPrice") or info.get("targetMedianPrice")
-        if val is not None and not pd.isna(val):
-            result["Price Target"] = f"{float(val):.2f}"
-
-    # Optional Finnhub fallback if Yahoo returned N/A
-    if result["Rating"] == "N/A" or result["Price Target"] == "N/A":
-        fh_key = _get_finnhub_key()
-        if fh_key:
-            fh_rating, fh_target = _fetch_finnhub_analyst(ticker, fh_key)
-            if result["Rating"] == "N/A" and fh_rating:
-                result["Rating"] = fh_rating
-            if result["Price Target"] == "N/A" and fh_target:
-                result["Price Target"] = fh_target
-        else:
-            debug_notes.append("finnhub:no_key")
-
-    result["_debug"] = " | ".join(debug_notes)
-    return result
+    return {
+        "Revenue": _format_metric_with_growth(revenue, rev_growth),
+        "Net Income": _format_metric_with_growth(net_income, ni_growth),
+        "Rating": rating,
+        "Price Target": price_target,
+    }
 
 
 def fetch_history(ticker: str, interval: str, period: str, retries: int = 2) -> pd.DataFrame:
     for attempt in range(retries + 1):
         try:
+            # auto_adjust=False keeps raw OHLC closer to chart prices for BB/Ichimoku
             df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
             if df is not None and not df.empty and {"High", "Low", "Close"}.issubset(df.columns):
                 clean = df.dropna(subset=["High", "Low", "Close"])
@@ -405,7 +332,6 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
     ichi_rows: list[dict] = []
     bb_rows: list[dict] = []
     fundamentals_cache: dict[str, dict[str, str]] = {}
-    debug_rows: list[dict] = []
     loaded = 0
     skipped_short = 0
     failed = 0
@@ -427,17 +353,13 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
         if ichi or bb:
             if ticker not in fundamentals_cache:
                 fundamentals_cache[ticker] = fetch_fundamentals(ticker)
-                time.sleep(0.25)
+                time.sleep(0.35)
             fund = fundamentals_cache[ticker]
-            clean_fund = {k: v for k, v in fund.items() if not k.startswith("_")}
-
-            if fund.get("Rating") == "N/A" or fund.get("Price Target") == "N/A":
-                debug_rows.append({"Ticker": ticker, "Notes": fund.get("_debug", "")})
 
             if ichi:
-                ichi_rows.append({"Ticker": ticker, **ichi, **clean_fund})
+                ichi_rows.append({"Ticker": ticker, **ichi, **fund})
             if bb:
-                bb_rows.append({"Ticker": ticker, **bb, **clean_fund})
+                bb_rows.append({"Ticker": ticker, **bb, **fund})
 
         if i < len(targets) - 1:
             time.sleep(0.15)
@@ -453,7 +375,6 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
 
     ichi_df = pd.DataFrame(ichi_rows, columns=ichi_cols)
     bb_df = pd.DataFrame(bb_rows, columns=bb_cols)
-    debug_df = pd.DataFrame(debug_rows, columns=["Ticker", "Notes"])
     stats = {
         "requested": len(targets),
         "loaded": loaded,
@@ -461,7 +382,7 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
         "skipped_short": skipped_short,
         "as_of": pd.Timestamp.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
     }
-    return ichi_df, bb_df, stats, debug_df
+    return ichi_df, bb_df, stats
 
 
 st.set_page_config(page_title="MAFX Screener", layout="wide")
@@ -492,7 +413,7 @@ if st.button("Run Scan", type="primary"):
 
     count_label = min(len(tickers), int(max_tickers)) if max_tickers else len(tickers)
     with st.spinner(f"Scanning {count_label} tickers on {timeframe}..."):
-        ichi_df, bb_df, stats, debug_df = run_scan_cached(timeframe, int(max_tickers), tuple(tickers))
+        ichi_df, bb_df, stats = run_scan_cached(timeframe, int(max_tickers), tuple(tickers))
 
     st.caption(
         f"As of {stats['as_of']} | Requested: {stats['requested']} | "
@@ -505,7 +426,3 @@ if st.button("Run Scan", type="primary"):
 
     st.subheader("Bollinger Bands 55 Re-Entry (Max 2 Candles)")
     st.dataframe(bb_df, use_container_width=True, hide_index=True)
-
-    if not debug_df.empty:
-        with st.expander("Analyst Data Diagnostics (N/A rows)"):
-            st.dataframe(debug_df, use_container_width=True, hide_index=True)
