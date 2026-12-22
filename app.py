@@ -114,6 +114,8 @@ def check_bollinger_55(df: pd.DataFrame) -> dict | None:
     above_band = close > upper
     below_band = close < lower
 
+    # Check if re-entry into the band happened on the latest bar (1) or 1 bar ago (2),
+    # and stayed inside the band since that cross.
     for offset in (0, 1):
         idx = len(close) - 1 - offset
         if idx < 1:
@@ -188,6 +190,40 @@ def _series_latest(stmt: pd.DataFrame, row_names: list[str]) -> float | None:
     return None
 
 
+def _rating_from_summary(summary: pd.DataFrame | None) -> str | None:
+    if summary is None or summary.empty:
+        return None
+    row = summary.iloc[0]
+    counts = {
+        "Strong Buy": int(row.get("strongBuy", 0) or 0),
+        "Buy": int(row.get("buy", 0) or 0),
+        "Hold": int(row.get("hold", 0) or 0),
+        "Sell": int(row.get("sell", 0) or 0),
+        "Strong Sell": int(row.get("strongSell", 0) or 0),
+    }
+    total = sum(counts.values())
+    if total <= 0:
+        return None
+
+    score = (
+        counts["Strong Buy"] * 1.0
+        + counts["Buy"] * 2.0
+        + counts["Hold"] * 3.0
+        + counts["Sell"] * 4.0
+        + counts["Strong Sell"] * 5.0
+    ) / total
+
+    if score <= 1.5:
+        return "Strong Buy"
+    if score <= 2.5:
+        return "Buy"
+    if score <= 3.5:
+        return "Hold"
+    if score <= 4.5:
+        return "Sell"
+    return "Strong Sell"
+
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_fundamentals(ticker: str) -> dict[str, str]:
     empty = {
@@ -196,19 +232,20 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
         "Rating": "N/A",
         "Price Target": "N/A",
     }
+    t = yf.Ticker(ticker)
+
+    info: dict = {}
     try:
-        t = yf.Ticker(ticker)
         info = t.info or {}
     except Exception:
-        return empty
+        info = {}
 
+    # Revenue & Net Income (+ YoY growth)
     revenue = info.get("totalRevenue")
     rev_growth = info.get("revenueGrowth")
-
     net_income = info.get("netIncomeToCommon")
     ni_growth = info.get("earningsGrowth")
 
-    # Fallback to annual/quarterly income statements if growth/values are missing
     if revenue is None or rev_growth is None or net_income is None or ni_growth is None:
         try:
             inc = t.income_stmt
@@ -223,17 +260,44 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
         except Exception:
             pass
 
+    # Analyst Rating (info -> recommendations_summary -> upgrades_downgrades)
+    rating = "N/A"
     rating_raw = info.get("recommendationKey") or info.get("averageAnalystRating")
     if isinstance(rating_raw, str) and rating_raw.strip():
         rating = rating_raw.replace("_", " ").title()
     else:
-        rating = "N/A"
+        try:
+            derived = _rating_from_summary(t.recommendations_summary)
+            if derived:
+                rating = derived
+        except Exception:
+            pass
 
-    target = info.get("targetMeanPrice") or info.get("targetMedianPrice")
-    if target is not None and not pd.isna(target):
-        price_target = f"{float(target):.2f}"
-    else:
-        price_target = "N/A"
+        if rating == "N/A":
+            try:
+                ud = t.upgrades_downgrades
+                if ud is not None and not ud.empty and "ToGrade" in ud.columns:
+                    latest_grade = ud["ToGrade"].dropna().iloc[0]
+                    if str(latest_grade).strip():
+                        rating = str(latest_grade).strip().title()
+            except Exception:
+                pass
+
+    # Price Target (analyst_price_targets -> info)
+    price_target = "N/A"
+    try:
+        pt = t.analyst_price_targets
+        if isinstance(pt, dict):
+            target_val = pt.get("mean") or pt.get("median")
+            if target_val is not None and not pd.isna(target_val):
+                price_target = f"{float(target_val):.2f}"
+    except Exception:
+        pass
+
+    if price_target == "N/A":
+        target_val = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+        if target_val is not None and not pd.isna(target_val):
+            price_target = f"{float(target_val):.2f}"
 
     return {
         "Revenue": _format_metric_with_growth(revenue, rev_growth),
@@ -246,6 +310,7 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
 def fetch_history(ticker: str, interval: str, period: str, retries: int = 2) -> pd.DataFrame:
     for attempt in range(retries + 1):
         try:
+            # auto_adjust=False keeps raw OHLC closer to chart prices for BB/Ichimoku
             df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
             if df is not None and not df.empty and {"High", "Low", "Close"}.issubset(df.columns):
                 clean = df.dropna(subset=["High", "Low", "Close"])
@@ -322,11 +387,17 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
 st.set_page_config(page_title="MAFX Screener", layout="wide")
 st.title("MAFX Screener — Ichimoku & BB(55)")
 
-col1, col2 = st.columns([1, 1])
+col1, col2, col3 = st.columns([1, 1, 0.5])
 with col1:
     timeframe = st.selectbox("Timeframe", options=list(TIMEFRAMES.keys()), index=2)
 with col2:
     max_tickers = st.number_input("Max tickers (0 = all)", min_value=0, max_value=500, value=15, step=5)
+with col3:
+    st.write("")
+    st.write("")
+    if st.button("Clear Cache"):
+        st.cache_data.clear()
+        st.rerun()
 
 if st.button("Run Scan", type="primary"):
     try:
