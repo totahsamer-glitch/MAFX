@@ -34,21 +34,6 @@ HTTP_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-VALID_RATINGS = (
-    "strong buy",
-    "moderate buy",
-    "buy",
-    "outperform",
-    "overweight",
-    "hold",
-    "neutral",
-    "underperform",
-    "underweight",
-    "reduce",
-    "sell",
-    "strong sell",
-)
-
 
 def load_tickers(path: Path) -> list[str]:
     if not path.exists():
@@ -214,97 +199,69 @@ def _series_latest(stmt: pd.DataFrame, row_names: list[str]) -> float | None:
     return None
 
 
-def _normalize_rating(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    cleaned = re.sub(r"\s*\([^)]*\)", "", str(raw)).replace("_", " ").strip()
-    low = cleaned.lower()
-    for r in VALID_RATINGS:
-        if low == r or low.startswith(r + " "):
-            return r.title()
-    return None
+def _extract_earnings_date(t: yf.Ticker | None, info: dict) -> str:
+    if t is not None:
+        try:
+            cal = t.calendar
+            if isinstance(cal, dict):
+                ed = cal.get("Earnings Date")
+                if isinstance(ed, (list, tuple)) and ed:
+                    return pd.to_datetime(ed[0]).strftime("%Y-%m-%d")
+                if ed is not None:
+                    return pd.to_datetime(ed).strftime("%Y-%m-%d")
+            elif isinstance(cal, pd.DataFrame) and not cal.empty:
+                if "Earnings Date" in cal.index:
+                    val = cal.loc["Earnings Date"].dropna().iloc[0]
+                    return pd.to_datetime(val).strftime("%Y-%m-%d")
+                if "Earnings Date" in cal.columns:
+                    val = cal["Earnings Date"].dropna().iloc[0]
+                    return pd.to_datetime(val).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+
+    for key in ("earningsTimestamp", "earningsTimestampStart"):
+        ts = info.get(key)
+        if ts is not None and not pd.isna(ts):
+            try:
+                return pd.to_datetime(int(ts), unit="s").strftime("%Y-%m-%d")
+            except Exception:
+                pass
+    return "N/A"
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def fetch_stockanalysis_forecast(ticker: str) -> tuple[str, str]:
-    """Fetch (rating, price_target) from stockanalysis.com/stocks/<ticker>/forecast/."""
+def fetch_stockanalysis_target(ticker: str) -> str:
+    """Fetch price_target from stockanalysis.com/stocks/<ticker>/forecast/."""
     slug = ticker.lower().replace("-", ".")
     url = f"https://stockanalysis.com/stocks/{slug}/forecast/"
     try:
         resp = requests.get(url, headers=HTTP_HEADERS, timeout=10)
         if not resp.ok or not resp.text:
-            return "N/A", "N/A"
+            return "N/A"
         html = resp.text
     except Exception:
-        return "N/A", "N/A"
+        return "N/A"
 
-    rating = "N/A"
-    price_target = "N/A"
     soup = BeautifulSoup(html, "html.parser")
 
-    # 1) Table / summary rows with label "Analysts" and "Price Target"
     for tr in soup.find_all("tr"):
         cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-        if len(cells) >= 2:
-            label = cells[0].lower()
-            val = cells[1]
-            if rating == "N/A" and label in {"analysts", "analyst rating", "consensus"}:
-                norm = _normalize_rating(val)
-                if norm:
-                    rating = norm
-            if price_target == "N/A" and label.startswith("price target"):
-                m = re.search(r"([0-9]+(?:\.[0-9]{1,2})?)", val.replace(",", ""))
-                if m:
-                    price_target = f"{float(m.group(1)):.2f}"
-
-    # 2) Adjacent label/value elements (e.g., <a>Analysts</a> followed by value)
-    if rating == "N/A":
-        for el in soup.find_all(["a", "span", "div", "td", "th", "dt"]):
-            if el.get_text(" ", strip=True).lower() in {"analysts", "analyst rating"}:
-                nxt = el.find_next_sibling()
-                candidates = []
-                if nxt:
-                    candidates.append(nxt.get_text(" ", strip=True))
-                if el.parent:
-                    parent_parts = [p.strip() for p in el.parent.stripped_strings]
-                    if len(parent_parts) >= 2 and parent_parts[0].lower().startswith("analyst"):
-                        candidates.append(parent_parts[1])
-                for cand in candidates:
-                    norm = _normalize_rating(cand)
-                    if norm:
-                        rating = norm
-                        break
-            if rating != "N/A":
-                break
-
-    # 3) Regex / embedded payload fallback
-    if rating == "N/A":
-        for pat in (
-            r'"rating"\s*:\s*"([^"]+)"',
-            r'"analystRating"\s*:\s*"([^"]+)"',
-            r'"consensus"\s*:\s*"([^"]+)"',
-            r"Analysts[^A-Za-z0-9]{1,80}(Strong Buy|Moderate Buy|Buy|Outperform|Overweight|Hold|Neutral|Underperform|Underweight|Reduce|Sell|Strong Sell)",
-        ):
-            m = re.search(pat, html, flags=re.IGNORECASE)
+        if len(cells) >= 2 and cells[0].lower().startswith("price target"):
+            m = re.search(r"([0-9]+(?:\.[0-9]{1,2})?)", cells[1].replace(",", ""))
             if m:
-                norm = _normalize_rating(m.group(1))
-                if norm:
-                    rating = norm
-                    break
+                return f"{float(m.group(1)):.2f}"
 
-    if price_target == "N/A":
-        for pat in (
-            r"(?:average|mean)\s+price\s+target[^$0-9]{0,120}?\$?([0-9]+(?:\.[0-9]{1,2})?)",
-            r'"priceTarget"\s*:\s*([0-9]+(?:\.[0-9]{1,2})?)',
-        ):
-            m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
-            if m:
-                val = float(m.group(1))
-                if val > 0:
-                    price_target = f"{val:.2f}"
-                    break
+    for pat in (
+        r"(?:average|mean)\s+price\s+target[^$0-9]{0,120}?\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        r'"priceTarget"\s*:\s*([0-9]+(?:\.[0-9]{1,2})?)',
+    ):
+        m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            val = float(m.group(1))
+            if val > 0:
+                return f"{val:.2f}"
 
-    return rating, price_target
+    return "N/A"
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -313,8 +270,8 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
     rev_growth = None
     net_income = None
     ni_growth = None
-    yf_rating = "N/A"
     yf_target = "N/A"
+    beta_str = "N/A"
 
     try:
         t = yf.Ticker(ticker)
@@ -342,22 +299,27 @@ def fetch_fundamentals(ticker: str) -> dict[str, str]:
         except Exception:
             pass
 
-    norm_info_rating = _normalize_rating(info.get("recommendationKey") or info.get("averageAnalystRating"))
-    if norm_info_rating:
-        yf_rating = norm_info_rating
+    beta_val = info.get("beta")
+    if beta_val is not None and not pd.isna(beta_val):
+        try:
+            beta_str = f"{float(beta_val):.2f}"
+        except Exception:
+            pass
+
+    earnings_date = _extract_earnings_date(t, info)
 
     target_val = info.get("targetMeanPrice") or info.get("targetMedianPrice")
     if target_val is not None and not pd.isna(target_val):
         yf_target = f"{float(target_val):.2f}"
 
-    sa_rating, sa_target = fetch_stockanalysis_forecast(ticker)
-    rating = sa_rating if sa_rating != "N/A" else yf_rating
+    sa_target = fetch_stockanalysis_target(ticker)
     price_target = sa_target if sa_target != "N/A" else yf_target
 
     return {
         "Revenue": _format_metric_with_growth(revenue, rev_growth),
         "Net Income": _format_metric_with_growth(net_income, ni_growth),
-        "Rating": rating,
+        "Beta": beta_str,
+        "Earnings Date": earnings_date,
         "Price Target": price_target,
     }
 
@@ -420,11 +382,11 @@ def run_scan_cached(timeframe: str, limit: int, ticker_tuple: tuple[str, ...]):
 
     ichi_cols = [
         "Ticker", "Signal", "Candles", "Close", "Cloud_Top", "Cloud_Bot",
-        "Revenue", "Net Income", "Rating", "Price Target",
+        "Revenue", "Net Income", "Beta", "Earnings Date", "Price Target",
     ]
     bb_cols = [
         "Ticker", "Signal", "Candles", "Close", "BB_Basis", "BB_Upper", "BB_Lower",
-        "Revenue", "Net Income", "Rating", "Price Target",
+        "Revenue", "Net Income", "Beta", "Earnings Date", "Price Target",
     ]
 
     ichi_df = pd.DataFrame(ichi_rows, columns=ichi_cols)
