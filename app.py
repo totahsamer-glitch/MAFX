@@ -7,6 +7,7 @@ import pandas as pd
 import requests
 import streamlit as st
 import yfinance as yf
+from bs4 import BeautifulSoup
 
 DEFAULT_TICKERS_FILE = Path("tickers.txt")
 
@@ -219,36 +220,60 @@ def fetch_stockanalysis_forecast(ticker: str) -> tuple[str, str]:
     rating = "N/A"
     price_target = "N/A"
 
-    # Match consensus rating text near "analyst consensus" / "rating"
-    rating_patterns = [
-        r"consensus\s+rating[^<]{0,120}?<(?:span|strong|div|p)[^>]*>([^<]{2,30})<",
-        r"rating\s+is\s+(?:a\s+)?<strong>([^<]{2,30})</strong>",
-        r"\"rating\"\s*:\s*\"([^\"]{2,30})\"",
-    ]
-    for pat in rating_patterns:
-        m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
-        if m:
-            candidate = _strip_tags(m.group(1)).title()
-            if any(w in candidate.lower() for w in ("buy", "hold", "sell", "outperform", "underperform")):
-                rating = candidate
+    soup = BeautifulSoup(html, "html.parser")
+
+    for row in soup.find_all(["tr", "div", "li"]):
+        cells = [
+            c.get_text(" ", strip=True)
+            for c in row.find_all(["td", "th", "div", "span"], recursive=False)
+        ]
+        if len(cells) < 2:
+            text_parts = [p.strip() for p in row.stripped_strings]
+            if len(text_parts) >= 2:
+                label = text_parts[0].lower()
+                val = text_parts[1]
+            else:
+                continue
+        else:
+            label = cells[0].lower()
+            val = cells[-1]
+
+        if label in {"analysts", "analyst rating", "consensus"} and rating == "N/A":
+            cleaned = re.sub(r"\s*\([^)]*\)", "", val).strip()
+            if re.fullmatch(
+                r"(strong\s+)?(buy|hold|sell|outperform|underperform)",
+                cleaned,
+                flags=re.I,
+            ):
+                rating = cleaned.title()
+
+        if label.startswith("price target") and price_target == "N/A":
+            m = re.search(r"([0-9]+(?:\.[0-9]{1,2})?)", val.replace(",", ""))
+            if m:
+                price_target = f"{float(m.group(1)):.2f}"
+
+    if rating == "N/A":
+        for pat in (
+            r'"analystRating"\s*:\s*"([^"]+)"',
+            r'"consensus"\s*:\s*"([^"]+)"',
+            r">\s*Analysts\s*<[^>]+>.*?>(Strong Buy|Buy|Hold|Sell|Strong Sell)<",
+        ):
+            m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
+            if m:
+                rating = _strip_tags(m.group(1)).title()
                 break
 
-    # Match average/mean price target
-    target_patterns = [
-        r"(?:average|mean)\s+price\s+target[^$0-9]{0,120}?\$?([0-9]+(?:\.[0-9]{1,2})?)",
-        r"price\s+target\s+of\s+\$?([0-9]+(?:\.[0-9]{1,2})?)",
-        r"\"priceTarget\"\s*:\s*([0-9]+(?:\.[0-9]{1,2})?)",
-    ]
-    for pat in target_patterns:
-        m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
-        if m:
-            try:
+    if price_target == "N/A":
+        for pat in (
+            r"(?:average|mean)\s+price\s+target[^$0-9]{0,120}?\$?([0-9]+(?:\.[0-9]{1,2})?)",
+            r'"priceTarget"\s*:\s*([0-9]+(?:\.[0-9]{1,2})?)',
+        ):
+            m = re.search(pat, html, flags=re.IGNORECASE | re.DOTALL)
+            if m:
                 val = float(m.group(1))
                 if val > 0:
                     price_target = f"{val:.2f}"
                     break
-            except ValueError:
-                pass
 
     return rating, price_target
 
